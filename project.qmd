@@ -4,8 +4,6 @@ format:
   html:
     embed-resources: true
 author:
-- Arnav Srivastava
-- Ria Khazanchi
 - Mahima Gyamlani
 ---
 

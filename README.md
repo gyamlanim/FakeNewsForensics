@@ -3,7 +3,7 @@
 A text-classification project and Shiny app that detects the *rhetorical style*
 of misinformation, rather than attempting to fact-check claims directly.
 
-**Authors:** Arnav Srivastava, Ria Khazanchi, Mahima Gyamlani
+**Author:** Mahima Gyamlani
 
 ## Idea
 
@@ -52,4 +52,4 @@ AI tools (primarily Claude) were used as a support resource — understanding
 specific R library APIs (`httr2`, `rvest`, `textrecipes`, `bslib`, `shiny`),
 debugging guidance, and code organization. All major components (scrubbing
 pipeline, feature engineering, modeling workflow, Shiny app) were implemented
-by the authors. See `project.qmd` for the full disclosure.
+by me. See `project.qmd` for the full disclosure.

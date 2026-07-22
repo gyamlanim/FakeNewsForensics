@@ -1,0 +1,247 @@
+---
+title: "Fake News Forensics"
+format:
+  html:
+    embed-resources: true
+author:
+- Arnav Srivastava
+- Ria Khazanchi
+- Mahima Gyamlani
+---
+
+## Setup
+
+```{r setup, include=FALSE}
+# Load libraries for data manipulation, modeling, and text analysis
+library(tidyverse)
+library(tidymodels)
+library(tidytext)
+library(textrecipes)
+library(tokenizers)
+library(vip)
+library(shiny)
+library(bslib)
+
+# Set global knitr options for consistent figure output
+knitr::opts_chunk$set(
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5
+)
+
+# Load data locally from the repository to ensure reproducibility and offline rendering
+# These files were originally sourced from the ISOT Fake News Dataset
+real_df <- read_csv("data/real.csv")
+fake_df <- read_csv("data/fake.csv")
+```
+
+## Introduction
+
+Figuring out whether a news article is fake turns out to be a harder problem than it first appears. Asking whether a model can verify truth or lies directly leads nowhere: checking facts requires external knowledge, cross-referencing sources, and reasoning about events over time, none of which an isolated classifier can do. We reframed the question instead. Can a model detect the writing style of misinformation, independent of whether any specific claim is actually true?
+
+This reframing is not an evasion. Made-up stories rarely state lies in a neutral voice. They are built to bypass critical thinking through emotional pressure, hints at conspiracy, and aggressive formatting. These rhetorical habits leave measurable traces in the text, and our hypothesis is that those traces are consistent enough across fake articles to be learned by a classifier. Importantly, showing which features triggered a prediction matters just as much as the prediction itself.
+
+The ISOT Fake News Dataset, sourced from the University of Victoria, provides a clean binary split: articles from Reuters (real) and articles from politically motivated websites flagged by PolitiFact and Wikipedia (fake). The dataset's origin shapes what any model actually learns. We are training a detector for the style of fast-spreading political misinformation, not for subtle inaccuracies hidden inside otherwise professional writing.
+
+## Methods / Implementation
+
+The data pipeline uses `tidyverse` tools: `stringr` for regex-based scrubbing, `tidytext` for tokenization and word frequency analysis, and `purrr` for applying feature engineering across every row without explicit loops. Modeling uses the complete `tidymodels` workflow pattern, where a recipe defines preprocessing, a model spec defines the algorithm, and a workflow object bundles both so that training and prediction share an identical preprocessing path. The deployed product is a `shiny` application styled with `bslib`, which fetches live article data via `httr2` and scrapes article bodies with `rvest`.
+
+```{r model-and-analysis, fig.width=9, fig.height=5, warning=FALSE, message=FALSE}
+# RED FLAG SCOREBOARD (shared logic)
+# We apply this during training so the Random Forest can learn the predictive
+# weight of each rhetorical category as a numeric feature.
+calculate_red_flags <- function(text) {
+  cats <- list(
+    "Sensationalism"         = c("shocking","explosive","bombshell","breaking","urgent","exposed",
+                                 "stunning","incredible","unbelievable","jaw-dropping","mind-blowing"),
+    "Conspiracy Framing"     = c("hoax","rigged","stolen","cover-up","coverup","deep state","sheeple",
+                                 "agenda","puppet","controlled","brainwashed","wake up"),
+    "Emotional Manipulation" = c("disgusting","terrifying","horrifying","heartbreaking","tragic",
+                                 "outrage","outraged","furious","fury","crisis","catastrophe"),
+    "Vague Sourcing"         = c("sources say","reportedly","allegedly","according to sources",
+                                 "some say","it is believed","unconfirmed","rumored"),
+    "Clickbait / Urgency"    = c("you won't believe","must see","must watch","share now",
+                                 "before it's too late","act now","viral"),
+    "Authority Undermining"  = c("fake news","mainstream media","msm","lamestream","liberal media",
+                                 "establishment","elites","globalists","traitor","corrupt politician")
+  )
+
+  lt <- str_to_lower(text)
+
+  map_dfc(names(cats), function(cat) {
+    count <- sum(sapply(cats[[cat]], function(t) str_count(lt, stringr::fixed(t))))
+    col_name <- case_when(
+      cat == "Sensationalism"         ~ "sensationalism_count",
+      cat == "Conspiracy Framing"     ~ "conspiracy_count",
+      cat == "Emotional Manipulation" ~ "emotional_count",
+      cat == "Vague Sourcing"         ~ "vague_sourcing_count",
+      cat == "Clickbait / Urgency"    ~ "clickbait_count",
+      cat == "Authority Undermining"  ~ "authority_undermining_count"
+    )
+    setNames(tibble(count), col_name)
+  })
+}
+
+# MERGE AND SCRUB
+# Remove datelines and publisher signatures to prevent the model from
+# identifying the source instead of the writing style.
+news_data <- bind_rows(
+  real_df |> mutate(label = "real"),
+  fake_df |> mutate(label = "fake")
+) |>
+  mutate(
+    label = as.factor(label),
+    title_length  = nchar(title),
+    caps_in_title = str_count(title, "[A-Z]{2,}"),
+    excl_in_title = str_count(title, "!"),
+    text = str_remove(text, "^.*\\(Reuters\\) - "),
+    text = str_remove_all(text, "WASHINGTON|LONDON|MOSCOW|BEIJING")
+  ) |>
+  rename(full_text = text) |>
+  drop_na(full_text) |>
+  filter(nchar(full_text) > 50)
+
+# APPLY FEATURE ENGINEERING
+# Use purrr::map_dfr to compute red flag counts for every article functionally
+red_flag_counts <- map_dfr(
+  paste(news_data$title, news_data$full_text),
+  calculate_red_flags
+)
+news_data <- bind_cols(news_data, red_flag_counts)
+
+# EXPLORATORY PLOTS
+news_data |>
+  unnest_tokens(word, full_text) |>
+  anti_join(stop_words) |>
+  filter(!str_detect(word, "^[0-9]+$")) |>
+  group_by(label) |>
+  count(word, sort = TRUE) |>
+  slice_max(n, n = 15) |>
+  ungroup() |>
+  ggplot(aes(n, reorder_within(word, n, label), fill = label)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_reordered() +
+  facet_wrap(~label, scales = "free") +
+  theme_minimal() +
+  labs(title = "Top Words by Label",
+       subtitle = "Publisher tags removed to prevent data leakage")
+
+news_data |>
+  select(label, title_length, caps_in_title, excl_in_title) |>
+  pivot_longer(cols = -label, names_to = "metric", values_to = "value") |>
+  ggplot(aes(x = label, y = value, fill = label)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+  facet_wrap(~metric, scales = "free") +
+  theme_minimal() +
+  labs(title = "Headline Style Patterns by Label")
+
+# MODELING
+set.seed(123)
+news_split <- initial_split(news_data, prop = 0.8, strata = label)
+train_data <- training(news_split)
+test_data  <- testing(news_split)
+
+news_recipe <- recipe(
+  label ~ full_text + title_length + caps_in_title + excl_in_title +
+          sensationalism_count + conspiracy_count + emotional_count +
+          vague_sourcing_count + clickbait_count + authority_undermining_count,
+  data = train_data
+) |>
+  step_tokenize(full_text) |>
+  step_tokenfilter(full_text, max_tokens = 1000) |>
+  step_tfidf(full_text) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+rf_spec <- rand_forest() |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+final_fit <- workflow() |>
+  add_recipe(news_recipe) |>
+  add_model(rf_spec) |>
+  fit(data = train_data)
+
+saveRDS(final_fit, "news_model_scrubbed.rds")
+```
+
+### Why These Specific Design Decisions
+
+The scrubbing step is the most consequential part of the pipeline, not the model. Without it, a naive classifier achieves near-perfect accuracy by learning that articles mentioning "Reuters" are real, which is publisher identification rather than misinformation detection and would fail completely on any real-world input. We stripped datelines (the `(Reuters) -` prefix), explicit Reuters mentions, and high-frequency geographic tags because these appear almost exclusively in Reuters articles and trivially separate the two classes. The risk is subtle: even a single leaked token, like a city name appearing 5,000 times in real articles and twice in fake ones, inflates accuracy without the model learning anything about rhetorical style. The word frequency plot above exists specifically to verify this. If "Reuters" or "Washington" appear in the top tokens after scrubbing, the pipeline is broken.
+
+We chose TF-IDF over raw word counts because raw counts amplify common words regardless of discriminative value. We chose it over pre-trained embeddings like Word2Vec or GloVe because those import semantic knowledge from external corpora, potentially encoding signals beyond stylistic patterns, which would undermine the framing of the problem as style detection. TF-IDF weights words that are frequent within an article but rare across the corpus, which naturally surfaces the idiosyncratic vocabulary of misinformation without borrowing external knowledge. The `step_tokenize` + `step_tokenfilter` + `step_tfidf` sequence in the recipe formalizes this, and the recipe structure guarantees the same transformation is applied at both training and inference time. This is exactly why we bundled everything into a workflow object and serialized it with `saveRDS` rather than applying transformations by hand.
+
+We capped `max_tokens` at 1,000 after testing higher limits and finding that the marginal accuracy gain did not justify the compute cost. Beyond 1,000 features, training time grows substantially while the model becomes harder to introspect. This is a profiling-motivated decision, not an arbitrary one.
+
+We extracted title length, ALL CAPS counts, and exclamation points as explicit features rather than relying on TF-IDF to capture them implicitly because TF-IDF processes tokens after lowercasing, so capitalization patterns are invisible to it entirely. A headline like "BREAKING: DEEP STATE EXPOSED" tokenizes identically to "Breaking: Deep State Exposed." Extracting these signals with `str_count` and regex patterns before tokenization preserves information that TF-IDF would otherwise destroy. The boxplots confirm this matters: ALL CAPS bursts appear near-zero in real articles and have a long right tail in fake ones, a distributional difference a text-only model would never see.
+
+We used `strata = label` in the train/test split because without it, random chance could put nearly all articles of one class into the training set, producing a test set that does not reflect the true class balance. Stratification guarantees the 80/20 ratio holds within each class, making the held-out accuracy a reliable estimate of real-world performance rather than an artifact of how the split fell.
+
+We included `step_zv` to remove zero-variance predictors after TF-IDF because some tokens appear in only one article in the entire corpus, producing a column that is zero everywhere except one row. These columns contribute no signal and slow down training, so removing them automatically keeps the feature set clean without manual inspection.
+
+We chose a Random Forest over logistic regression or gradient boosting primarily because of variable importance scores. The interpretability requirement was baked into the problem framing from the start. Logistic regression coefficients are unstable under multicollinearity with 1,000+ TF-IDF features and hard to communicate to a general user. Gradient boosting produces importance scores that are harder to align with individual predictions. The `ranger` engine with `importance = "impurity"` gives a clean global ranking of which tokens most reduced entropy across all trees, and this ranking is what powers the per-article word highlighting in the Shiny app. When a user submits an article, we intersect their article's tokens against the top-ranked features and surface only the words present in both, giving them a personalized explanation of what drove their specific prediction rather than a generic list of globally important model words.
+
+We apply `step_normalize` on numeric predictors because, while Random Forests are theoretically invariant to feature scale for split quality, `ranger`'s impurity-based importance scores are sensitive to it. Title length ranges from 0 to 200 while TF-IDF features are mostly 0 with small positive values. Without normalization, title length's raw variance dominates the importance scores, making it appear more influential than it actually is. Normalizing ensures the importance ranking reflects predictive contribution rather than measurement scale.
+
+## Discussion & Conclusion
+
+The model achieves 99.7% accuracy with a Kappa of 0.994, and it is worth being honest about what that number does and does not mean.
+
+The high accuracy is real but partly a function of dataset characteristics. The ISOT dataset has an unusually clean class separation: real articles come from a single professional newswire with consistent style, and fake articles come from a specific stratum of politically motivated websites with a consistently different style. In deployment on genuinely ambiguous content, like a tabloid that mixes sensationalism with accurate facts or a state-sponsored outlet that mimics neutral tone, accuracy would degrade substantially. We are detecting the fingerprint of a particular kind of fake news, not fake news universally.
+
+More interesting than the accuracy number is what the variable importance plot reveals. Headline structural markers (ALL CAPS counts, exclamation points) rank among the top features alongside specific TF-IDF tokens. This means the model is not just memorizing vocabulary. It is learning that how something is formatted is as discriminative as what words are used. The implication for the app design was that surfacing formatting signals alongside word-level highlights gives users a more complete picture of what the model is actually responding to.
+
+The 12 real articles misclassified as fake and 13 fake articles misclassified as real are worth examining. Real articles get misclassified when they cover genuinely alarming events using urgent language: disaster reporting can legitimately use words the model associates with sensationalism. Fake articles get misclassified when written in an unusually dry, professional register, a deliberate mimicry of legitimate journalism that the model has no mechanism to detect. Both failure modes point to the same conclusion: the model detects stylistic norms, not factual reliability. An article can be factually wrong in a calm tone and factually right in an alarming one.
+
+This is why the Shiny app is designed around interpretation rather than verdict. The gauge gives a probability, not a classification. The scoreboard surfaces which rhetorical categories triggered the score. The highlighted article shows exactly which words contributed. The goal is to train the user's eye, not replace their judgment, because a model that encourages passive trust in its output replicates the exact epistemic failure it is meant to help with.
+
+```{r final-evaluation, fig.width=8, fig.height=5, warning=FALSE, message=FALSE}
+# Variable importance
+final_fit |>
+  extract_fit_parsnip() |>
+  vip(num_features = 10) +
+  theme_minimal() +
+  labs(title = "Variable Importance: Top 10 Predictive Features")
+
+# Accuracy metrics
+test_results <- predict(final_fit, test_data) |>
+  bind_cols(test_data)
+
+test_results |>
+  metrics(truth = label, estimate = .pred_class)
+
+# Confusion matrix
+test_results |>
+  conf_mat(truth = label, estimate = .pred_class) |>
+  autoplot(type = "heatmap")
+```
+
+## Appendix: Shiny Application
+
+The `app.R` file loads `news_model_scrubbed.rds` and applies the same publisher-scrubbing regex used during training before every prediction. This is required, not optional, because the model must see input in the format it was trained on. A user pasting a Reuters article without scrubbing would get an inflated "real" probability driven by publisher tokens rather than stylistic content. The serialized workflow object handles this automatically because the recipe is bundled inside it, so `predict()` re-applies tokenization and TF-IDF without any manual preprocessing step.
+
+For URL fetching, we use `observeEvent` rather than a standard reactive because updating the two text input fields is a side effect, not a computed value. Reactives re-execute unexpectedly when their dependencies change, which is the wrong behavior for a network request with UI side effects. We validate the URL format before making the request to avoid a round-trip on obviously malformed input, and we distinguish between failure types (paywall at HTTP 401, legal block at HTTP 451, network-level scraper detection at timeout) rather than showing a generic error, because a user who knows which one they hit can actually do something about it.
+
+We use `eventReactive` for the analysis pipeline rather than a reactive because model inference takes one to two seconds and should only run on deliberate button clicks, not on every keystroke. The 200-character minimum enforced by `validate()` before any computation begins is not arbitrary: the TF-IDF representation of a 50-word article has almost no signal and confidence intervals are too wide to be useful.
+
+We use `renderUI` throughout the results panel rather than a static layout so that panels appear and disappear based on analysis results. The credible sources panel, for instance, only renders when the model scores an article above 50%, which is the model's natural decision boundary. Below it, showing counter-reporting implies doubt about content the model considers probably legitimate, which is the wrong signal to send.
+
+We chose `bslib` over base Shiny styling because it provides a responsive two-column grid via `layout_column_wrap` without custom CSS media queries, and a component system with `card` and `card_header` that keeps layout code readable. The Red Flag Scoreboard is a rule-based system that counts occurrences across six rhetorical categories and feeds those counts into the model as additional features, making the scoreboard simultaneously an input to the prediction and an explanation of it. A high count in any category pushes the gauge upward, and the app communicates this connection explicitly so users understand why the two are coupled. The six categories come from the misinformation rhetoric literature rather than being arbitrary word lists.
+
+The Flesch-Kincaid score is displayed but deliberately excluded from the model. Readability is a useful diagnostic signal because misinformation tends to score high (60 to 80) by targeting broad audiences with short simple sentences even when the claims are extreme. Adding it as a feature would penalize articles for being easy to read, which is neither a reliable indicator of fakeness nor a fair criterion.
+
+The sentiment arc is computed at the paragraph level rather than the document level because document-level averaging collapses variance. An article that starts hopeful and ends in catastrophism shows up as neutral under document-level scoring. Paragraph-level scoring preserves the arc shape, which is a known rhetorical pattern in misinformation where emotional intensity escalates toward a fearful conclusion. We display this as a bar chart rather than a line chart because paragraphs are discrete units and a line would imply smooth interpolation between what are actually unequally-weighted text segments.
+
+For word highlighting, multi-word phrases like "deep state" are sorted longest-first before matching so they are matched before their constituent words. Without this, "deep" gets wrapped in a highlight tag individually and the word-boundary regex then fails to find "deep state" as a unit in the second pass. We implemented this via sorted replacement rather than a trie because the phrase list is small enough that the overhead of building a trie structure produces no meaningful performance gain.
+
+## AI Disclosure
+
+We used AI tools (primarily Claude) as a support resource throughout this project. We used it to better understand specific R libraries and functions such as `httr2`, `rvest`, `textrecipes`, `bslib`, and `shiny`.
+
+We also used it for debugging guidance, particularly to work through issues with `httr2` request headers, HTTP/2 compatibility problems causing crashes on certain news sites, and conditional rendering failures in `tagList`. We also used it to think through how to better structure and organize our code.
+
+In a few cases, we adapted small snippets of code after understanding how they worked, but we did not copy full code blocks or rely on AI to generate entire sections of the project. All major components, including the data scrubbing pipeline, feature engineering, modeling workflow, and Shiny app, were implemented by us.
+
+Overall, AI was used as a learning and support tool rather than a substitute for our own work.

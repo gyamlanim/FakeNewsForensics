@@ -1,0 +1,3 @@
+# Copy to .Renviron in the project root and fill in your own NewsAPI.org key.
+# Never commit the real .Renviron file.
+NEWS_API_KEY=your_newsapi_org_key_here

@@ -295,7 +295,7 @@ build_gauge_svg <- function(fake_pct) {
 
 # 3. UI
 ui <- page_sidebar(
-  title = "TruthLens — Fake News Forensics",
+  title = "TruthLens: Fake News Forensics",
   theme = bs_theme(version=5, bootswatch="flatly", primary="#1a1a2e", secondary="#e94560"),
   
   tags$head(tags$style(HTML("
@@ -518,7 +518,7 @@ server <- function(input, output, session) {
       },
       
       tags$div(class="card", style="margin-bottom:1rem;",
-               tags$div(class="card-header","Article — Misinformation Pattern Words Highlighted"),
+               tags$div(class="card-header","Article: Misinformation Pattern Words Highlighted"),
                tags$div(class="card-body", style="padding:14px;font-size:14px;line-height:1.7;",
                         tags$p(style="font-size:12px;color:#888;margin-bottom:12px;","Red highlights show words/phrases from the six scoreboard categories."),
                         tags$div(style="max-height:500px;overflow-y:auto;padding:10px;background:#fafafa;border-radius:6px;",
@@ -586,7 +586,7 @@ server <- function(input, output, session) {
         div(style="padding:12px;font-size:13px;color:#555;line-height:1.8;",
             tags$ul(
               tags$li(strong("Model:")," Hybrid Random Forest trained on the ISOT dataset. Combines TF-IDF, headline metadata, and six scoreboard category counts. 99.73% accuracy on held-out test data."),
-              tags$li(strong("Gauge:")," Predicted probability the article is fake. The scoreboard counts are actual model features, so higher counts directly push the gauge upward — scoreboard and gauge are coupled, not independent."),
+              tags$li(strong("Gauge:")," Predicted probability the article is fake. The scoreboard counts are actual model features, so higher counts directly push the gauge upward; scoreboard and gauge are coupled, not independent."),
               tags$li(strong("Red Flag Scoreboard:")," Rule-based counts across six rhetorical categories. These feed into the model AND explain the prediction simultaneously."),
               tags$li(strong("URL Fetch:")," Works on most open-access sites. Paywalled or bot-protected outlets return a specific error with suggestions for free alternatives."),
               tags$li(strong("Readability (Flesch-Kincaid):")," Higher = easier to read. Misinformation tends to score high because it targets broad audiences with simple sentences, even when the claims are extreme."),
